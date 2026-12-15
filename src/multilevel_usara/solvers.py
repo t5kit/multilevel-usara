@@ -25,8 +25,8 @@ from .bench import Stopwatch
 from .operators import Level, operator_norm_sq
 from .sara import (
     SARA,
-    moreau_yosida_grad,
     moreau_yosida_value,
+    moreau_yosida_value_and_grad,
     prox_weighted_l1_pos,
     weighted_l1,
 )
@@ -130,14 +130,18 @@ class CoarseModel:
     y: torch.Tensor
     beta: float
 
+    def residual(self, x: torch.Tensor) -> torch.Tensor:
+        """Φ_H x − Sy."""
+        return self.physics.A(x) - self.y
+
     def grad(self, x: torch.Tensor) -> torch.Tensor:
         """∇L_H(x) = Φ_H*(Φ_H x − Sy)."""
-        return self.physics.A_adjoint(self.physics.A(x) - self.y)
+        return self.physics.A_adjoint(self.residual(x))
 
-    def objective(self, x: torch.Tensor, v: torch.Tensor) -> float:
-        """F_H(x) = ½‖Φ_H x − Sy‖² + ⟨v_H, x⟩."""
-        r = self.physics.A(x) - self.y
-        return (0.5 * torch.sum(r.real**2 + r.imag**2) + torch.sum(v * x)).item()
+    def objective(self, x: torch.Tensor, v: torch.Tensor, r: torch.Tensor | None = None):
+        """F_H(x) = ½‖Φ_H x − Sy‖² + ⟨v_H, x⟩ (a 0-d tensor); pass r = Φ_H x − Sy to reuse it."""
+        r = self.residual(x) if r is None else r
+        return 0.5 * torch.sum(r.real**2 + r.imag**2) + torch.sum(v * x)
 
 
 def coarse_models(levels: list[Level], img_size: tuple[int, int]) -> list[CoarseModel]:
@@ -148,11 +152,21 @@ def coarse_models(levels: list[Level], img_size: tuple[int, int]) -> list[Coarse
     ]
 
 
-def coarse_descent(x: torch.Tensor, model: CoarseModel, v: torch.Tensor, p: int) -> torch.Tensor:
-    """p gradient steps on F_H(x) = L_H(x) + ⟨v, x⟩ with τ_H = 1/β_H (F_H decreases)."""
+def coarse_descent(
+    x: torch.Tensor,
+    model: CoarseModel,
+    v: torch.Tensor,
+    p: int,
+    grad_l: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """p gradient steps on F_H(x) = L_H(x) + ⟨v, x⟩ with τ_H = 1/β_H (F_H decreases).
+
+    ``grad_l`` = ∇L_H(x) at the starting point, if already known (saves one Φ_H*Φ_H).
+    """
     tau_h = 1.0 / model.beta
-    for _ in range(p):
-        x = x - tau_h * (model.grad(x) + v)
+    for i in range(p):
+        g = grad_l if (i == 0 and grad_l is not None) else model.grad(x)
+        x = x - tau_h * (g + v)
     return x
 
 
@@ -174,13 +188,16 @@ def coarse_correction(
     then unbounded below along the null space of SΦ and long coarse steps can diverge.
     """
     model = models[0]
-    v = g - model.grad(z)
+    r_z = model.residual(z)
+    grad_l = model.physics.A_adjoint(r_z)  # ∇L_H(z), reused by the first coarse step
+    v = g - grad_l
     x = z
     if len(models) > 1:
-        cand = x + alpha * (coarse_correction(x, g, models[1:], p, alpha) - x)
-        if model.objective(cand, v) < model.objective(x, v):
-            x = cand
-    return coarse_descent(x, model, v, p)
+        cand = z + alpha * (coarse_correction(z, g, models[1:], p, alpha) - z)
+        r_c = model.residual(cand)
+        if model.objective(cand, v, r_c) < model.objective(z, v, r_z):
+            x, grad_l = cand, model.physics.A_adjoint(r_c)
+    return coarse_descent(x, model, v, p, grad_l)
 
 
 def iml_fista(
@@ -211,14 +228,24 @@ def iml_fista(
     tau = kwargs.get("tau") or 1.0 / problem.beta
     gamma = tau if gamma is None else gamma
 
-    def ml_step(z: torch.Tensor, k: int) -> tuple[torch.Tensor, bool] | None:
+    w, sara = problem.weights, problem.sara
+
+    def ml_step(z: torch.Tensor, k: int) -> tuple[torch.Tensor, bool, torch.Tensor] | None:
         if k not in ml_set:
             return None
-        g = problem.grad_data(z) + moreau_yosida_grad(z, problem.weights, gamma, problem.sara)
+        # residuals are reused: the gradient of L at the returned point goes back to the
+        # FISTA step, so an ML iteration costs one more Φ*Φ than a FISTA iteration
+        r_z = problem.residual(z)
+        grad_l = problem.physics.A_adjoint(r_z)
+        m_z, grad_m = moreau_yosida_value_and_grad(z, w, gamma, sara)
+        g = grad_l + grad_m  # ∇(L + R_γ)(z)
         cand = z + alpha * (coarse_correction(z, g, coarse, p, alpha) - z)
-        if problem.smoothed_objective(cand, gamma) < problem.smoothed_objective(z, gamma):
-            return cand, True
-        return z, False
+        r_c = problem.residual(cand)
+        f_c = 0.5 * torch.sum(r_c.real**2 + r_c.imag**2) + moreau_yosida_value(cand, w, gamma, sara)
+        f_z = 0.5 * torch.sum(r_z.real**2 + r_z.imag**2) + m_z
+        if f_c < f_z:
+            return cand, True, problem.physics.A_adjoint(r_c)
+        return z, False, grad_l
 
     return _run(problem, accelerate=True, a=a, ml_step=ml_step, **kwargs)
 
@@ -236,7 +263,7 @@ def _run(
     prox_tol_decay: float = 0.0,
     record_every: int = 1,
     x_true: torch.Tensor | None = None,
-    ml_step: Callable[[torch.Tensor, int], tuple[torch.Tensor, bool] | None] | None = None,
+    ml_step: Callable[[torch.Tensor, int], tuple | None] | None = None,
 ) -> SolverResult:
     """Common loop of FB, FISTA and IML-FISTA.
 
@@ -245,8 +272,8 @@ def _run(
     ``prox_tol / k**prox_tol_decay`` (or after ``prox_max_iter`` dual steps): a decay > 1
     makes the prox errors shrink along the iterations, as the convergence theory of inexact
     FISTA asks for summable errors. Objective and SNR (if ``x_true`` is given) are recorded
-    every ``record_every`` iterations with the clock stopped. ``ml_step(z, k)`` returns the
-    pair (z_k, accepted), or None when iteration k has no ML step.
+    every ``record_every`` iterations with the clock stopped. ``ml_step(z, k)`` returns
+    (z_k, accepted, ∇L(z_k)), or None when iteration k has no ML step.
     """
     y = problem.y
     device = y.device
@@ -275,13 +302,16 @@ def _run(
             z = x + ((t_k - 1) / t_next) * (x - x_prev)
         else:
             z = x
+        grad_z = None
         if ml_step is not None:
             out = ml_step(z, k)
             if out is not None:
-                z, accepted = out
+                z, accepted, grad_z = out
                 (hist.ml_iters if accepted else hist.ml_rejected).append(k)
+        if grad_z is None:
+            grad_z = problem.grad_data(z)
         res = prox_weighted_l1_pos(
-            z - tau * problem.grad_data(z),
+            z - tau * grad_z,
             tau,
             problem.weights,
             problem.sara,

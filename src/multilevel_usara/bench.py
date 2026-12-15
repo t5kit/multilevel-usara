@@ -69,23 +69,31 @@ def compare_solvers(
     x_true: torch.Tensor,
     K_values=(5, 10, 20),
     alphas=(1.0,),
-    p: int = 5,
+    p_values=(5,),
+    n_levels_values=None,
     time_budget: float = 60.0,
     record_every: int = 1,
 ) -> dict:
-    """FISTA and IML-FISTA (every K in ``K_values`` × α in ``alphas``) at equal time.
+    """FISTA and IML-FISTA at equal time, over the grid
+    levels (``n_levels_values``, default: all of ``coarse``) × p × K × α.
 
+    ``coarse`` lists the coarse models from fine to coarse; L levels use ``coarse[:L-1]``.
     Returns {run name: History}.
     """
     from .solvers import fista, iml_fista
 
+    if n_levels_values is None:
+        n_levels_values = (len(coarse) + 1,)
     opts = dict(n_iter=10**9, time_budget=time_budget, record_every=record_every, x_true=x_true)
     runs = {"fista": fista(problem, **opts).history}
-    for K in K_values:
-        for alpha in alphas:
-            runs[f"iml K={K} a={alpha:g}"] = iml_fista(
-                problem, coarse, ml_iters=K, p=p, alpha=alpha, **opts
-            ).history
+    for n_levels in n_levels_values:
+        for p in p_values:
+            for K in K_values:
+                for alpha in alphas:
+                    name = f"iml L={n_levels} p={p} K={K} a={alpha:g}"
+                    runs[name] = iml_fista(
+                        problem, coarse[: n_levels - 1], ml_iters=K, p=p, alpha=alpha, **opts
+                    ).history
     return runs
 
 
@@ -97,7 +105,7 @@ def summary_table(runs: dict, snr_times=(2, 5, 10), rel_tol: float = 1e-3) -> st
         return next((i for i, s in enumerate(h.time) if s >= t), len(h.time) - 1)
 
     f_best = min(min(h.objective) for h in runs.values())
-    head = f"{'run':18s} {'it':>6s} {'ML ok/rej':>9s} {'t to F*':>9s}"
+    head = f"{'run':24s} {'it':>6s} {'ML ok/rej':>9s} {'t to F*':>9s}"
     head += "".join(f" {'SNR@' + str(t) + 's':>9s}" for t in snr_times) + f" {'SNR end':>8s}"
     lines = [
         f"F* (best seen) = {f_best:.6g}, 't to F*' = first time with F - F* <= {rel_tol:g} F*",
@@ -109,7 +117,7 @@ def summary_table(runs: dict, snr_times=(2, 5, 10), rel_tol: float = 1e-3) -> st
             float("nan"),
         )
         ml = f"{len(h.ml_iters)}/{len(h.ml_rejected)}"
-        row = f"{name:18s} {h.iters[-1]:6d} {ml:>9s} {t_hit:8.1f}s"
+        row = f"{name:24s} {h.iters[-1]:6d} {ml:>9s} {t_hit:8.1f}s"
         row += "".join(f" {h.snr[at(h, t)]:8.2f} " for t in snr_times) + f" {h.snr[-1]:8.2f}"
         lines.append(row)
     return "\n".join(lines)
@@ -118,7 +126,7 @@ def summary_table(runs: dict, snr_times=(2, 5, 10), rel_tol: float = 1e-3) -> st
 def main(argv: list[str] | None = None) -> None:
     """FISTA vs IML-FISTA on a simulated MeerKAT coverage (3C353 image).
 
-    python -m multilevel_usara.bench --device cuda --nt 500 --time-budget 120
+    python -m multilevel_usara.bench --device cuda --nt 500 --time-budget 60
     """
     import argparse
     import json
@@ -135,11 +143,11 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--dec", type=float, default=-40.0, help="declination in degrees")
     parser.add_argument("--superres", type=float, default=1.5)
     parser.add_argument("--input-snr", type=float, default=19.0)
-    parser.add_argument("--levels", type=int, default=3)
-    parser.add_argument("--p", type=int, default=5)
-    parser.add_argument("--K", type=int, nargs="+", default=[5, 10, 20])
+    parser.add_argument("--levels", type=int, nargs="+", default=[2, 3])
+    parser.add_argument("--p", type=int, nargs="+", default=[1, 2, 5])
+    parser.add_argument("--K", type=int, nargs="+", default=[5])
     parser.add_argument("--alpha", type=float, nargs="+", default=[1.0])
-    parser.add_argument("--time-budget", type=float, default=120.0, help="seconds per run")
+    parser.add_argument("--time-budget", type=float, default=60.0, help="seconds per run")
     parser.add_argument("--lam-factors", type=float, nargs="+", default=[3e-6, 1e-5, 3e-5, 1e-4])
     parser.add_argument("--search-budget", type=float, default=15.0, help="seconds per λ")
     parser.add_argument("--data-dir", default="data")
@@ -156,7 +164,7 @@ def main(argv: list[str] | None = None) -> None:
     phi = make_operator(img_size, uv, device)
     y, sigma = add_noise(phi.A(x_true), args.input_snr, seed=0)
     sara = SARA(img_size)
-    levels = build_levels(img_size, uv, y, n_levels=args.levels, device=device)
+    levels = build_levels(img_size, uv, y, n_levels=max(args.levels), device=device)
     beta = operator_norm_sq(phi, img_size)
     coarse = coarse_models(levels, img_size)
     gpu = torch.cuda.get_device_name(device) if device.type == "cuda" else device.type
@@ -189,7 +197,8 @@ def main(argv: list[str] | None = None) -> None:
         x_true,
         K_values=args.K,
         alphas=args.alpha,
-        p=args.p,
+        p_values=args.p,
+        n_levels_values=args.levels,
         time_budget=args.time_budget,
     )
     print(summary_table(runs))

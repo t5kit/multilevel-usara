@@ -5,6 +5,7 @@ from multilevel_usara.sara import (
     SARA,
     moreau_yosida_grad,
     moreau_yosida_value,
+    moreau_yosida_value_and_grad,
     prox_weighted_l1_pos,
     weighted_l1,
 )
@@ -112,3 +113,12 @@ def test_mps_matches_cpu():
     c_mps = sara.adjoint(x.to("mps"))
     assert torch.allclose(c_mps.cpu(), c_cpu, atol=1e-5)
     assert torch.allclose(sara.forward(c_mps).cpu(), x, atol=1e-5)
+
+
+def test_moreau_yosida_value_and_grad():
+    img_size = (16, 16)
+    sara = SARA(img_size, level=2)
+    x = _rand(1, 1, *img_size)
+    val, grad = moreau_yosida_value_and_grad(x, 0.7, 0.05, sara)
+    assert torch.allclose(val, moreau_yosida_value(x, 0.7, 0.05, sara))
+    assert torch.allclose(grad, moreau_yosida_grad(x, 0.7, 0.05, sara))

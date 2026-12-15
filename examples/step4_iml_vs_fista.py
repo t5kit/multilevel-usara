@@ -54,7 +54,7 @@ def main() -> None:
         x_true,
         K_values=args.K,
         alphas=args.alpha,
-        p=args.p,
+        p_values=[args.p],
         time_budget=args.time_budget,
         record_every=args.record_every,
     )

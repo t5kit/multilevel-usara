@@ -64,7 +64,16 @@ def test_bench_helpers(synthetic, coarse3):
     costs = operator_costs(levels, SARA((32, 32), bases=("db1", "dirac"), level=2), x_true)
     assert [c[1] for c in costs] == [600, 300, 150, 0]
     assert all(c[2] > 0 for c in costs)
-    runs = compare_solvers(problem, coarse3, x_true, K_values=(2,), time_budget=0.2)
-    assert set(runs) == {"fista", "iml K=2 a=1"}
+    runs = compare_solvers(
+        problem,
+        coarse3,
+        x_true,
+        K_values=(2,),
+        p_values=(1, 2),
+        n_levels_values=(2, 3),
+        time_budget=0.2,
+    )
+    names = {f"iml L={L} p={p} K=2 a=1" for L in (2, 3) for p in (1, 2)}
+    assert set(runs) == {"fista"} | names
     table = summary_table(runs, snr_times=(0.1,))
-    assert "fista" in table and "iml K=2 a=1" in table
+    assert all(n in table for n in names)

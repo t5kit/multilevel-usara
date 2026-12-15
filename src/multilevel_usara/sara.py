@@ -163,7 +163,10 @@ def moreau_yosida_value(
         env_γ(w|·|)(c) = c²/(2γ)            if |c| ≤ γw
                        = w|c| − γw²/2       otherwise.
     """
-    c = sara.adjoint(x)
+    return _huber(sara.adjoint(x), weights, gamma)
+
+
+def _huber(c: torch.Tensor, weights: torch.Tensor | float, gamma: float) -> torch.Tensor:
     w = torch.as_tensor(weights, dtype=c.dtype, device=c.device)
     a = c.abs()
     small = a <= gamma * w
@@ -175,3 +178,11 @@ def moreau_yosida_grad(
 ) -> torch.Tensor:
     """∇R_γ(x) = Ψ clip(Ψ* x / γ, −W, W). Lipschitz constant ≤ ‖Ψ‖²/γ = 1/γ."""
     return sara.forward(_clip(sara.adjoint(x) / gamma, weights))
+
+
+def moreau_yosida_value_and_grad(
+    x: torch.Tensor, weights: torch.Tensor | float, gamma: float, sara: SARA
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """(R_γ(x), ∇R_γ(x)) with one Ψ* and one Ψ."""
+    c = sara.adjoint(x)
+    return _huber(c, weights, gamma), sara.forward(_clip(c / gamma, weights))
