@@ -9,21 +9,16 @@ ML step, α_H) at the same time budget, and writes the traces to results/step4_<
 from __future__ import annotations
 
 import argparse
-import itertools
 import json
 from pathlib import Path
 
 import torch
 
+from multilevel_usara.bench import compare_solvers, summary_table
 from multilevel_usara.data import add_noise, load_demo
 from multilevel_usara.operators import build_levels, make_operator, operator_norm_sq
 from multilevel_usara.sara import SARA
-from multilevel_usara.solvers import Problem, coarse_models, fista, iml_fista
-
-
-def _at(h, t: float) -> int:
-    """Index of the first record at or after time t (last record if none)."""
-    return next((i for i, s in enumerate(h.time) if s >= t), len(h.time) - 1)
+from multilevel_usara.solvers import Problem, coarse_models
 
 
 def main() -> None:
@@ -53,27 +48,17 @@ def main() -> None:
     print(f"m per level: {[lev.n_vis for lev in levels]}")
     print(f"β per level: {[round(b, 2) for b in [problem.beta] + [c.beta for c in coarse]]}")
 
-    opts = dict(n_iter=10**9, time_budget=args.time_budget, record_every=args.record_every)
-    runs = {"fista": fista(problem, x_true=x_true, **opts).history}
-    for K, alpha in itertools.product(args.K, args.alpha):
-        runs[f"iml K={K} a={alpha:g}"] = iml_fista(
-            problem, coarse, ml_iters=K, p=args.p, alpha=alpha, x_true=x_true, **opts
-        ).history
-
-    f_best = min(min(h.objective) for h in runs.values())
-    print(f"\nF* (best seen) = {f_best:.6g}")
-    header = f"{'run':18s} {'it':>5s} {'ML ok/rej':>9s}  t(F-F*<1e-3F*)"
-    print(header + "   SNR@2s  SNR@5s SNR@10s  SNR end")
-    for name, h in runs.items():
-        t_hit = next(
-            (t for t, f in zip(h.time, h.objective, strict=True) if f - f_best <= 1e-3 * f_best),
-            float("nan"),
-        )
-        snrs = "  ".join(f"{h.snr[_at(h, t)]:6.2f}" for t in (2, 5, 10))
-        ml = f"{len(h.ml_iters)}/{len(h.ml_rejected)}"
-        print(
-            f"{name:18s} {h.iters[-1]:5d} {ml:>9s}  {t_hit:8.1f} s       {snrs}  {h.snr[-1]:7.2f}"
-        )
+    runs = compare_solvers(
+        problem,
+        coarse,
+        x_true,
+        K_values=args.K,
+        alphas=args.alpha,
+        p=args.p,
+        time_budget=args.time_budget,
+        record_every=args.record_every,
+    )
+    print(summary_table(runs))
 
     path = Path("results") / f"step4_{device.type}.json"
     path.parent.mkdir(exist_ok=True)

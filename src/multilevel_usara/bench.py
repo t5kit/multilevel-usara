@@ -39,3 +39,182 @@ class Stopwatch:
         self.elapsed += time.perf_counter() - self._t0
         self._t0 = None
         return self.elapsed
+
+
+def time_call(fn, device: torch.device | str, repeat: int = 3) -> float:
+    """Mean wall-clock time of ``fn()`` in seconds, after one warm-up call."""
+    fn()
+    synchronize(device)
+    t0 = time.perf_counter()
+    for _ in range(repeat):
+        fn()
+    synchronize(device)
+    return (time.perf_counter() - t0) / repeat
+
+
+def operator_costs(levels, sara, x: torch.Tensor) -> list[tuple[str, int, float]]:
+    """Time of Φ_H*Φ_H x at each level and of Ψ Ψ* x: (name, m, seconds)."""
+    device = x.device
+    rows = []
+    for h, lev in enumerate(levels):
+        t = time_call(lambda lev=lev: lev.physics.A_adjoint(lev.physics.A(x)), device)
+        rows.append((f"Φ*Φ level {h}", lev.n_vis, t))
+    rows.append(("Ψ Ψ*", 0, time_call(lambda: sara.forward(sara.adjoint(x)), device)))
+    return rows
+
+
+def compare_solvers(
+    problem,
+    coarse,
+    x_true: torch.Tensor,
+    K_values=(5, 10, 20),
+    alphas=(1.0,),
+    p: int = 5,
+    time_budget: float = 60.0,
+    record_every: int = 1,
+) -> dict:
+    """FISTA and IML-FISTA (every K in ``K_values`` × α in ``alphas``) at equal time.
+
+    Returns {run name: History}.
+    """
+    from .solvers import fista, iml_fista
+
+    opts = dict(n_iter=10**9, time_budget=time_budget, record_every=record_every, x_true=x_true)
+    runs = {"fista": fista(problem, **opts).history}
+    for K in K_values:
+        for alpha in alphas:
+            runs[f"iml K={K} a={alpha:g}"] = iml_fista(
+                problem, coarse, ml_iters=K, p=p, alpha=alpha, **opts
+            ).history
+    return runs
+
+
+def summary_table(runs: dict, snr_times=(2, 5, 10), rel_tol: float = 1e-3) -> str:
+    """Text table: iterations, accepted/rejected ML steps, time to reach
+    F − F* ≤ rel_tol · F* (F* = best objective seen in any run) and SNR at given times."""
+
+    def at(h, t):
+        return next((i for i, s in enumerate(h.time) if s >= t), len(h.time) - 1)
+
+    f_best = min(min(h.objective) for h in runs.values())
+    head = f"{'run':18s} {'it':>6s} {'ML ok/rej':>9s} {'t to F*':>9s}"
+    head += "".join(f" {'SNR@' + str(t) + 's':>9s}" for t in snr_times) + f" {'SNR end':>8s}"
+    lines = [
+        f"F* (best seen) = {f_best:.6g}, 't to F*' = first time with F - F* <= {rel_tol:g} F*",
+        head,
+    ]
+    for name, h in runs.items():
+        t_hit = next(
+            (t for t, f in zip(h.time, h.objective, strict=True) if f - f_best <= rel_tol * f_best),
+            float("nan"),
+        )
+        ml = f"{len(h.ml_iters)}/{len(h.ml_rejected)}"
+        row = f"{name:18s} {h.iters[-1]:6d} {ml:>9s} {t_hit:8.1f}s"
+        row += "".join(f" {h.snr[at(h, t)]:8.2f} " for t in snr_times) + f" {h.snr[-1]:8.2f}"
+        lines.append(row)
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> None:
+    """FISTA vs IML-FISTA on a simulated MeerKAT coverage (3C353 image).
+
+    python -m multilevel_usara.bench --device cuda --nt 500 --time-budget 120
+    """
+    import argparse
+    import json
+    from pathlib import Path
+
+    from .data import add_noise, load_demo, meerkat_uv
+    from .operators import build_levels, make_operator, operator_norm_sq
+    from .sara import SARA
+    from .solvers import Problem, coarse_models, fista, snr_db
+
+    parser = argparse.ArgumentParser(description="FISTA vs IML-FISTA, simulated MeerKAT")
+    parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    parser.add_argument("--nt", type=int, default=500, help="points per baseline (m = 2016 nt)")
+    parser.add_argument("--dec", type=float, default=-40.0, help="declination in degrees")
+    parser.add_argument("--superres", type=float, default=1.5)
+    parser.add_argument("--input-snr", type=float, default=19.0)
+    parser.add_argument("--levels", type=int, default=3)
+    parser.add_argument("--p", type=int, default=5)
+    parser.add_argument("--K", type=int, nargs="+", default=[5, 10, 20])
+    parser.add_argument("--alpha", type=float, nargs="+", default=[1.0])
+    parser.add_argument("--time-budget", type=float, default=120.0, help="seconds per run")
+    parser.add_argument("--lam-factors", type=float, nargs="+", default=[3e-6, 1e-5, 3e-5, 1e-4])
+    parser.add_argument("--search-budget", type=float, default=15.0, help="seconds per λ")
+    parser.add_argument("--data-dir", default="data")
+    parser.add_argument("--out-dir", default="results")
+    args = parser.parse_args(argv)
+    device = torch.device(args.device)
+
+    x_true, _ = load_demo(args.data_dir)
+    img_size = tuple(x_true.shape[-2:])
+    x_true = x_true.to(device)
+    uv = meerkat_uv(
+        args.nt, dec_deg=args.dec, superresolution=args.superres, data_dir=args.data_dir
+    )
+    phi = make_operator(img_size, uv, device)
+    y, sigma = add_noise(phi.A(x_true), args.input_snr, seed=0)
+    sara = SARA(img_size)
+    levels = build_levels(img_size, uv, y, n_levels=args.levels, device=device)
+    beta = operator_norm_sq(phi, img_size)
+    coarse = coarse_models(levels, img_size)
+    gpu = torch.cuda.get_device_name(device) if device.type == "cuda" else device.type
+    print(f"device {gpu}, image {img_size}, m = {uv.shape[1]:,}, σ = {sigma:.3g}")
+    print(f"β per level: {[round(b, 3) for b in [beta] + [c.beta for c in coarse]]}")
+    costs = operator_costs(levels, sara, x_true)
+    for name, m, t in costs:
+        print(f"  {name:12s} m = {m:>11,d}  {t * 1e3:8.1f} ms")
+
+    scale = sara.adjoint(phi.A_adjoint(y)).abs().max().item()
+    search = {}
+    for f in args.lam_factors:
+        res = fista(
+            Problem(phi, y, f * scale, sara, beta),
+            n_iter=10**9,
+            time_budget=args.search_budget,
+            record_every=10**9,
+        )
+        search[f] = snr_db(res.x, x_true)
+        print(f"  λ factor {f:g}: SNR {search[f]:.2f} dB ({len(res.history.inner_iters)} it)")
+    best = max(search, key=search.get)
+    problem = Problem(phi, y, best * scale, sara, beta)
+    if best in (min(search), max(search)):
+        print("  note: the best λ factor is at the edge of --lam-factors; widen the grid")
+    print(f"λ = {best:g} × max|Ψ*Φ*y| = {best * scale:.4g}\n")
+
+    runs = compare_solvers(
+        problem,
+        coarse,
+        x_true,
+        K_values=args.K,
+        alphas=args.alpha,
+        p=args.p,
+        time_budget=args.time_budget,
+    )
+    print(summary_table(runs))
+
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    path = out_dir / f"large_m_nt{args.nt}_{device.type}.json"
+    path.write_text(
+        json.dumps(
+            {
+                "args": vars(args),
+                "device_name": gpu,
+                "m": uv.shape[1],
+                "sigma": sigma,
+                "betas": [beta] + [c.beta for c in coarse],
+                "costs": [{"name": n, "m": m, "seconds": t} for n, m, t in costs],
+                "lam_search": search,
+                "lam_factor": best,
+                "lam": best * scale,
+                "runs": {k: h.as_dict() for k, h in runs.items()},
+            }
+        )
+    )
+    print(f"saved {path}")
+
+
+if __name__ == "__main__":
+    main()
