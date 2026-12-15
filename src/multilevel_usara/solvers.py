@@ -1,20 +1,35 @@
-"""FB and FISTA for one weighted uSARA problem.
+"""FB, FISTA and IML-FISTA for one weighted uSARA problem.
 
     minimize  F(x) = L(x) + R(x, W),
     L(x) = ½‖Φx − y‖²,   R(x, W) = ‖W Ψ* x‖₁ + ι₊(x)          (arXiv:2403.13385)
 
 The prox of R has no closed form and is computed with dual forward-backward
 sub-iterations (``sara.prox_weighted_l1_pos``), warm-started from the previous dual variable.
+
+IML-FISTA adds, before some FISTA iterations, a multilevel (ML) step on the extrapolated
+point z_k, with coarse models in the data domain:
+    F_H(x) = L_H(x) + ⟨v_H, x⟩,   L_H(x) = ½‖SΦx − Sy‖²,   R_H = 0,
+    v_H = ∇(L + R_γ)(z_k) − ∇L_H(z_k)        (first-order coherence: ∇F_H(z_k) = ∇(L + R_γ)(z_k))
+    z⁺ = p gradient steps on F_H from z_k (step τ_H = 1/β_H, β_H = ‖SΦ‖²)
+    z_k ← z_k + α_H (z⁺ − z_k)
 """
 
 from __future__ import annotations
 
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
 
 import torch
 
 from .bench import Stopwatch
-from .sara import SARA, prox_weighted_l1_pos, weighted_l1
+from .operators import Level, operator_norm_sq
+from .sara import (
+    SARA,
+    moreau_yosida_grad,
+    moreau_yosida_value,
+    prox_weighted_l1_pos,
+    weighted_l1,
+)
 
 
 @dataclass
@@ -40,6 +55,12 @@ class Problem:
         data = 0.5 * torch.sum(r.real**2 + r.imag**2)
         return (data + weighted_l1(self.sara.adjoint(x), self.weights)).item()
 
+    def smoothed_objective(self, x: torch.Tensor, gamma: float) -> float:
+        """(L + R_γ)(x): data term plus the Moreau–Yosida smoothing of ‖W Ψ* x‖₁."""
+        r = self.residual(x)
+        data = 0.5 * torch.sum(r.real**2 + r.imag**2)
+        return (data + moreau_yosida_value(x, self.weights, gamma, self.sara)).item()
+
 
 def snr_db(x: torch.Tensor, x_true: torch.Tensor) -> float:
     """Reconstruction SNR: 20 log10(‖x_true‖ / ‖x − x_true‖)."""
@@ -53,6 +74,8 @@ class History:
 
     ``time`` is the algorithm's wall-clock time in seconds, excluding the recording.
     ``inner_iters`` has one entry per outer iteration (dual FB sub-iterations).
+    ``ml_iters`` lists the iterations k whose ML step was accepted, ``ml_rejected`` those
+    whose ML step was computed but rejected by the safeguard (IML-FISTA only).
     """
 
     iters: list[int] = field(default_factory=list)
@@ -60,6 +83,8 @@ class History:
     objective: list[float] = field(default_factory=list)
     snr: list[float] = field(default_factory=list)
     inner_iters: list[int] = field(default_factory=list)
+    ml_iters: list[int] = field(default_factory=list)
+    ml_rejected: list[int] = field(default_factory=list)
 
     def as_dict(self) -> dict:
         return {
@@ -68,6 +93,8 @@ class History:
             "objective": self.objective,
             "snr": self.snr,
             "inner_iters": self.inner_iters,
+            "ml_iters": self.ml_iters,
+            "ml_rejected": self.ml_rejected,
         }
 
 
@@ -95,6 +122,107 @@ def fista(problem: Problem, a: float = 4.0, **kwargs) -> SolverResult:
     return _run(problem, accelerate=True, a=a, **kwargs)
 
 
+@dataclass
+class CoarseModel:
+    """Coarse level H: Φ_H = SΦ, the data Sy and β_H = ‖SΦ‖²."""
+
+    physics: torch.nn.Module
+    y: torch.Tensor
+    beta: float
+
+    def grad(self, x: torch.Tensor) -> torch.Tensor:
+        """∇L_H(x) = Φ_H*(Φ_H x − Sy)."""
+        return self.physics.A_adjoint(self.physics.A(x) - self.y)
+
+    def objective(self, x: torch.Tensor, v: torch.Tensor) -> float:
+        """F_H(x) = ½‖Φ_H x − Sy‖² + ⟨v_H, x⟩."""
+        r = self.physics.A(x) - self.y
+        return (0.5 * torch.sum(r.real**2 + r.imag**2) + torch.sum(v * x)).item()
+
+
+def coarse_models(levels: list[Level], img_size: tuple[int, int]) -> list[CoarseModel]:
+    """Coarse models from ``operators.build_levels`` output (level 0, the fine one, skipped)."""
+    return [
+        CoarseModel(lev.physics, lev.y, operator_norm_sq(lev.physics, img_size))
+        for lev in levels[1:]
+    ]
+
+
+def coarse_descent(x: torch.Tensor, model: CoarseModel, v: torch.Tensor, p: int) -> torch.Tensor:
+    """p gradient steps on F_H(x) = L_H(x) + ⟨v, x⟩ with τ_H = 1/β_H (F_H decreases)."""
+    tau_h = 1.0 / model.beta
+    for _ in range(p):
+        x = x - tau_h * (model.grad(x) + v)
+    return x
+
+
+def coarse_correction(
+    z: torch.Tensor,
+    g: torch.Tensor,
+    models: list[CoarseModel],
+    p: int = 5,
+    alpha: float = 1.0,
+) -> torch.Tensor:
+    """z⁺ from z for the first model in ``models``, whose gradient at z must match ``g``.
+
+    v_H = g − ∇L_H(z), then p gradient steps on F_H. With more than one model (several
+    coarse levels), the next coarser model first corrects z in the same way, with the
+    target gradient ∇F_H(z) = g (V-cycle): z ← z + α (z⁺_{H+1} − z).
+
+    Safeguard (not in the paper): the correction from the coarser model is kept only if
+    it decreases F_H. Coarse models can have fewer visibilities than pixels, so F_H is
+    then unbounded below along the null space of SΦ and long coarse steps can diverge.
+    """
+    model = models[0]
+    v = g - model.grad(z)
+    x = z
+    if len(models) > 1:
+        cand = x + alpha * (coarse_correction(x, g, models[1:], p, alpha) - x)
+        if model.objective(cand, v) < model.objective(x, v):
+            x = cand
+    return coarse_descent(x, model, v, p)
+
+
+def iml_fista(
+    problem: Problem,
+    coarse: list[CoarseModel],
+    ml_iters: int | Collection[int] = 10,
+    p: int = 5,
+    alpha: float = 1.0,
+    gamma: float | None = None,
+    a: float = 4.0,
+    **kwargs,
+) -> SolverResult:
+    """IML-FISTA: FISTA with an ML step on z_k at the iterations in ``ml_iters``.
+
+    ``ml_iters`` is either K (ML steps at k = 1, …, K) or the set of iterations k.
+    ``coarse`` lists the coarse models from fine to coarse (``coarse_models``).
+    γ (Moreau–Yosida parameter of R_γ) defaults to τ = 1/β; α is α_H. With no ML
+    iteration this is exactly ``fista``. See ``_run`` for the other options.
+
+    Safeguard (not in the paper): the corrected z_k is kept only if it decreases the
+    smoothed objective L + R_γ; otherwise the iteration is a plain FISTA step.
+    """
+    if a <= 2:
+        raise ValueError("a must be > 2")
+    if not coarse:
+        raise ValueError("at least one coarse model is needed")
+    ml_set = set(range(1, ml_iters + 1)) if isinstance(ml_iters, int) else set(ml_iters)
+    tau = kwargs.get("tau") or 1.0 / problem.beta
+    gamma = tau if gamma is None else gamma
+
+    def ml_step(z: torch.Tensor, k: int) -> tuple[torch.Tensor, bool] | None:
+        if k not in ml_set:
+            return None
+        g = problem.grad_data(z) + moreau_yosida_grad(z, problem.weights, gamma, problem.sara)
+        cand = z + alpha * (coarse_correction(z, g, coarse, p, alpha) - z)
+        if problem.smoothed_objective(cand, gamma) < problem.smoothed_objective(z, gamma):
+            return cand, True
+        return z, False
+
+    return _run(problem, accelerate=True, a=a, ml_step=ml_step, **kwargs)
+
+
 def _run(
     problem: Problem,
     accelerate: bool,
@@ -108,15 +236,17 @@ def _run(
     prox_tol_decay: float = 0.0,
     record_every: int = 1,
     x_true: torch.Tensor | None = None,
+    ml_step: Callable[[torch.Tensor, int], tuple[torch.Tensor, bool] | None] | None = None,
 ) -> SolverResult:
-    """Common loop of FB and FISTA.
+    """Common loop of FB, FISTA and IML-FISTA.
 
     Stops after ``n_iter`` iterations or when the algorithm time exceeds ``time_budget``
     seconds. τ defaults to 1/β. The prox at iteration k stops at the relative tolerance
     ``prox_tol / k**prox_tol_decay`` (or after ``prox_max_iter`` dual steps): a decay > 1
     makes the prox errors shrink along the iterations, as the convergence theory of inexact
     FISTA asks for summable errors. Objective and SNR (if ``x_true`` is given) are recorded
-    every ``record_every`` iterations with the clock stopped.
+    every ``record_every`` iterations with the clock stopped. ``ml_step(z, k)`` returns the
+    pair (z_k, accepted), or None when iteration k has no ML step.
     """
     y = problem.y
     device = y.device
@@ -145,6 +275,11 @@ def _run(
             z = x + ((t_k - 1) / t_next) * (x - x_prev)
         else:
             z = x
+        if ml_step is not None:
+            out = ml_step(z, k)
+            if out is not None:
+                z, accepted = out
+                (hist.ml_iters if accepted else hist.ml_rejected).append(k)
         res = prox_weighted_l1_pos(
             z - tau * problem.grad_data(z),
             tau,
