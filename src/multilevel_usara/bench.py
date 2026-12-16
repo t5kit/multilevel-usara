@@ -188,6 +188,8 @@ def main(argv: list[str] | None = None) -> None:
     python -m multilevel_usara.bench --device cuda --nt 500 --time-budget 60
     python -m multilevel_usara.bench --device cuda --nt 1000 --reweight --time-budget 300
 
+    A single value in --lam-factors (or --rw-lam-factors) skips the λ search.
+
     With --reweight, compares uSARA (reweighting) with FISTA and with IML-FISTA inside.
     """
     import argparse
@@ -213,6 +215,9 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--lam-factors", type=float, nargs="+", default=[3e-6, 1e-5, 3e-5, 1e-4])
     parser.add_argument("--search-budget", type=float, default=15.0, help="seconds per λ")
     parser.add_argument("--reweight", action="store_true", help="compare uSARA runs")
+    parser.add_argument(
+        "--record-every", type=int, default=1, help="record objective and SNR every N iterations"
+    )
     parser.add_argument("--inner-max-iter", type=int, default=50, help="iterations per weights")
     parser.add_argument("--rw-lam-factors", type=float, nargs="+", default=[3e-5, 1e-4, 3e-4, 1e-3])
     parser.add_argument("--rw-search-budget", type=float, default=60.0, help="seconds per λ")
@@ -239,10 +244,14 @@ def main(argv: list[str] | None = None) -> None:
     costs = operator_costs(levels, sara, x_true)
     for name, m, t in costs:
         print(f"  {name:12s} m = {m:>11,d}  {t * 1e3:8.1f} ms")
+    peak_gb = torch.cuda.max_memory_allocated(device) / 1e9 if device.type == "cuda" else None
+    if peak_gb is not None:
+        print(f"  peak GPU memory so far: {peak_gb:.2f} GB")
 
     scale = sara.adjoint(phi.A_adjoint(y)).abs().max().item()
-    search = {}
-    for f in args.lam_factors:
+    # with a single factor there is nothing to choose: the search is skipped
+    search = {args.lam_factors[0]: None} if len(args.lam_factors) == 1 else {}
+    for f in args.lam_factors if len(args.lam_factors) > 1 else []:
         res = fista(
             Problem(phi, y, f * scale, sara, beta),
             n_iter=10**9,
@@ -251,9 +260,9 @@ def main(argv: list[str] | None = None) -> None:
         )
         search[f] = snr_db(res.x, x_true)
         print(f"  λ factor {f:g}: SNR {search[f]:.2f} dB ({len(res.history.inner_iters)} it)")
-    best = max(search, key=search.get)
+    best = max(search, key=lambda f: search[f] or 0.0)
     problem = Problem(phi, y, best * scale, sara, beta)
-    if best in (min(search), max(search)):
+    if len(search) > 1 and best in (min(search), max(search)):
         print("  note: the best λ factor is at the edge of --lam-factors; widen the grid")
     print(f"λ = {best:g} × max|Ψ*Φ*y| = {best * scale:.4g}\n")
 
@@ -261,7 +270,9 @@ def main(argv: list[str] | None = None) -> None:
     rw_search, rw_best = {}, None
     if args.reweight:
         print(f"ρ = {rho:.4g}")
-        for f in args.rw_lam_factors:
+        if len(args.rw_lam_factors) == 1:
+            rw_search[args.rw_lam_factors[0]] = None
+        for f in args.rw_lam_factors if len(args.rw_lam_factors) > 1 else []:
             res = usara(
                 problem,
                 f * scale,
@@ -273,8 +284,8 @@ def main(argv: list[str] | None = None) -> None:
             )
             rw_search[f] = snr_db(res.x, x_true)
             print(f"  uSARA λ factor {f:g}: SNR {rw_search[f]:.2f} dB")
-        rw_best = max(rw_search, key=rw_search.get)
-        if rw_best in (min(rw_search), max(rw_search)):
+        rw_best = max(rw_search, key=lambda f: rw_search[f] or 0.0)
+        if len(rw_search) > 1 and rw_best in (min(rw_search), max(rw_search)):
             print("  note: the best λ factor is at the edge of --rw-lam-factors; widen the grid")
         print(f"uSARA λ = {rw_best:g} × max|Ψ*Φ*y| = {rw_best * scale:.4g}\n")
         runs = compare_usara(
@@ -288,6 +299,7 @@ def main(argv: list[str] | None = None) -> None:
             n_levels_values=args.levels,
             time_budget=args.time_budget,
             inner_max_iter=args.inner_max_iter,
+            record_every=args.record_every,
         )
         print(usara_table(runs))
     else:
@@ -300,6 +312,7 @@ def main(argv: list[str] | None = None) -> None:
             p_values=args.p,
             n_levels_values=args.levels,
             time_budget=args.time_budget,
+            record_every=args.record_every,
         )
         print(summary_table(runs))
 
@@ -315,6 +328,7 @@ def main(argv: list[str] | None = None) -> None:
                 "m": uv.shape[1],
                 "sigma": sigma,
                 "betas": [beta] + [c.beta for c in coarse],
+                "peak_gpu_gb": peak_gb,
                 "costs": [{"name": n, "m": m, "seconds": t} for n, m, t in costs],
                 "lam_search": search,
                 "lam_factor": best,
