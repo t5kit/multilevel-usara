@@ -97,6 +97,65 @@ def compare_solvers(
     return runs
 
 
+def compare_usara(
+    problem,
+    lam: float,
+    rho: float,
+    coarse,
+    x_true: torch.Tensor,
+    K_values=(5,),
+    p_values=(1, 5),
+    n_levels_values=None,
+    time_budget: float = 300.0,
+    n_reweights: int = 10**9,
+    inner_max_iter: int = 50,
+    inner_rel_tol: float | None = None,
+    record_every: int = 1,
+) -> dict:
+    """uSARA with FISTA and with IML-FISTA (grid levels × p × K, α = 1) at equal time,
+    plus FISTA without reweighting ("fista no-rw", on ``problem`` with its own weights;
+    the uSARA runs use ``lam``). Returns {run name: History}."""
+    from .solvers import fista, usara
+
+    if n_levels_values is None:
+        n_levels_values = (len(coarse) + 1,)
+    common = dict(time_budget=time_budget, record_every=record_every, x_true=x_true)
+    opts = dict(
+        lam=lam,
+        rho=rho,
+        n_reweights=n_reweights,
+        inner_max_iter=inner_max_iter,
+        inner_rel_tol=inner_rel_tol,
+        **common,
+    )
+    runs = {"fista no-rw": fista(problem, n_iter=10**9, **common).history}
+    runs["usara fista"] = usara(problem, **opts).history
+    for n_levels in n_levels_values:
+        for p in p_values:
+            for K in K_values:
+                name = f"usara iml L={n_levels} p={p} K={K}"
+                runs[name] = usara(
+                    problem, coarse=coarse[: n_levels - 1], ml_iters=K, p=p, **opts
+                ).history
+    return runs
+
+
+def usara_table(runs: dict, snr_times=(10, 30, 100)) -> str:
+    """Text table for reweighted runs: iterations, weight updates, SNR at given times."""
+
+    def at(h, t):
+        return next((i for i, s in enumerate(h.time) if s >= t), len(h.time) - 1)
+
+    head = f"{'run':28s} {'it':>6s} {'rw':>4s} {'time':>7s}"
+    head += "".join(f" {'SNR@' + str(t) + 's':>9s}" for t in snr_times) + f" {'SNR end':>8s}"
+    lines = [head]
+    for name, h in runs.items():
+        row = f"{name:28s} {h.iters[-1]:6d} {len(h.reweight_iters):4d} {h.time[-1]:6.1f}s"
+        row += "".join(f" {h.snr[at(h, t)]:8.2f} " for t in snr_times) + f" {h.snr[-1]:8.2f}"
+        lines.append(row)
+    return "\n".join(lines)
+
+
 def summary_table(runs: dict, snr_times=(2, 5, 10), rel_tol: float = 1e-3) -> str:
     """Text table: iterations, accepted/rejected ML steps, time to reach
     F − F* ≤ rel_tol · F* (F* = best objective seen in any run) and SNR at given times."""
@@ -127,6 +186,9 @@ def main(argv: list[str] | None = None) -> None:
     """FISTA vs IML-FISTA on a simulated MeerKAT coverage (3C353 image).
 
     python -m multilevel_usara.bench --device cuda --nt 500 --time-budget 60
+    python -m multilevel_usara.bench --device cuda --nt 1000 --reweight --time-budget 300
+
+    With --reweight, compares uSARA (reweighting) with FISTA and with IML-FISTA inside.
     """
     import argparse
     import json
@@ -135,7 +197,7 @@ def main(argv: list[str] | None = None) -> None:
     from .data import add_noise, load_demo, meerkat_uv
     from .operators import build_levels, make_operator, operator_norm_sq
     from .sara import SARA
-    from .solvers import Problem, coarse_models, fista, snr_db
+    from .solvers import Problem, coarse_models, fista, noise_level_rho, snr_db, usara
 
     parser = argparse.ArgumentParser(description="FISTA vs IML-FISTA, simulated MeerKAT")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
@@ -150,6 +212,10 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--time-budget", type=float, default=60.0, help="seconds per run")
     parser.add_argument("--lam-factors", type=float, nargs="+", default=[3e-6, 1e-5, 3e-5, 1e-4])
     parser.add_argument("--search-budget", type=float, default=15.0, help="seconds per λ")
+    parser.add_argument("--reweight", action="store_true", help="compare uSARA runs")
+    parser.add_argument("--inner-max-iter", type=int, default=50, help="iterations per weights")
+    parser.add_argument("--rw-lam-factors", type=float, nargs="+", default=[3e-5, 1e-4, 3e-4, 1e-3])
+    parser.add_argument("--rw-search-budget", type=float, default=60.0, help="seconds per λ")
     parser.add_argument("--data-dir", default="data")
     parser.add_argument("--out-dir", default="results")
     args = parser.parse_args(argv)
@@ -191,21 +257,56 @@ def main(argv: list[str] | None = None) -> None:
         print("  note: the best λ factor is at the edge of --lam-factors; widen the grid")
     print(f"λ = {best:g} × max|Ψ*Φ*y| = {best * scale:.4g}\n")
 
-    runs = compare_solvers(
-        problem,
-        coarse,
-        x_true,
-        K_values=args.K,
-        alphas=args.alpha,
-        p_values=args.p,
-        n_levels_values=args.levels,
-        time_budget=args.time_budget,
-    )
-    print(summary_table(runs))
+    rho = noise_level_rho(sigma, beta)
+    rw_search, rw_best = {}, None
+    if args.reweight:
+        print(f"ρ = {rho:.4g}")
+        for f in args.rw_lam_factors:
+            res = usara(
+                problem,
+                f * scale,
+                rho,
+                n_reweights=10**9,
+                inner_max_iter=args.inner_max_iter,
+                time_budget=args.rw_search_budget,
+                record_every=10**9,
+            )
+            rw_search[f] = snr_db(res.x, x_true)
+            print(f"  uSARA λ factor {f:g}: SNR {rw_search[f]:.2f} dB")
+        rw_best = max(rw_search, key=rw_search.get)
+        if rw_best in (min(rw_search), max(rw_search)):
+            print("  note: the best λ factor is at the edge of --rw-lam-factors; widen the grid")
+        print(f"uSARA λ = {rw_best:g} × max|Ψ*Φ*y| = {rw_best * scale:.4g}\n")
+        runs = compare_usara(
+            problem,
+            rw_best * scale,
+            rho,
+            coarse,
+            x_true,
+            K_values=args.K,
+            p_values=args.p,
+            n_levels_values=args.levels,
+            time_budget=args.time_budget,
+            inner_max_iter=args.inner_max_iter,
+        )
+        print(usara_table(runs))
+    else:
+        runs = compare_solvers(
+            problem,
+            coarse,
+            x_true,
+            K_values=args.K,
+            alphas=args.alpha,
+            p_values=args.p,
+            n_levels_values=args.levels,
+            time_budget=args.time_budget,
+        )
+        print(summary_table(runs))
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    path = out_dir / f"large_m_nt{args.nt}_{device.type}.json"
+    prefix = "usara" if args.reweight else "large_m"
+    path = out_dir / f"{prefix}_nt{args.nt}_{device.type}.json"
     path.write_text(
         json.dumps(
             {
@@ -218,6 +319,10 @@ def main(argv: list[str] | None = None) -> None:
                 "lam_search": search,
                 "lam_factor": best,
                 "lam": best * scale,
+                "rho": rho,
+                "rw_lam_search": rw_search,
+                "rw_lam_factor": rw_best,
+                "rw_lam": None if rw_best is None else rw_best * scale,
                 "runs": {k: h.as_dict() for k, h in runs.items()},
             }
         )

@@ -12,10 +12,15 @@ point z_k, with coarse models in the data domain:
     v_H = ∇(L + R_γ)(z_k) − ∇L_H(z_k)        (first-order coherence: ∇F_H(z_k) = ∇(L + R_γ)(z_k))
     z⁺ = p gradient steps on F_H from z_k (step τ_H = 1/β_H, β_H = ‖SΦ‖²)
     z_k ← z_k + α_H (z⁺ − z_k)
+
+uSARA (``usara``) solves a sequence of such problems with reweighted weights
+    W_{i+1} = λ ρ (ρ + |Ψ* x̃_{i+1}|)⁻¹,
+where x̃_{i+1} is the (approximate) solution of the problem with weights W_i.
 """
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
 
@@ -76,6 +81,7 @@ class History:
     ``inner_iters`` has one entry per outer iteration (dual FB sub-iterations).
     ``ml_iters`` lists the iterations k whose ML step was accepted, ``ml_rejected`` those
     whose ML step was computed but rejected by the safeguard (IML-FISTA only).
+    ``reweight_iters`` lists the iterations after which the weights were updated (uSARA).
     """
 
     iters: list[int] = field(default_factory=list)
@@ -85,6 +91,7 @@ class History:
     inner_iters: list[int] = field(default_factory=list)
     ml_iters: list[int] = field(default_factory=list)
     ml_rejected: list[int] = field(default_factory=list)
+    reweight_iters: list[int] = field(default_factory=list)
 
     def as_dict(self) -> dict:
         return {
@@ -95,13 +102,29 @@ class History:
             "inner_iters": self.inner_iters,
             "ml_iters": self.ml_iters,
             "ml_rejected": self.ml_rejected,
+            "reweight_iters": self.reweight_iters,
         }
+
+    def append(self, other: History, k_offset: int) -> None:
+        """Append the traces of a run that follows this one (uSARA): its iterations are
+        shifted by ``k_offset`` and its record at k = 0 (this run's last point) is dropped."""
+        for name in ("iters", "time", "objective", "snr"):
+            values = getattr(other, name)
+            if name == "iters":
+                values = [k + k_offset for k in values]
+            getattr(self, name).extend(
+                values[1:] if other.iters and other.iters[0] == 0 else values
+            )
+        self.inner_iters.extend(other.inner_iters)
+        self.ml_iters.extend(k + k_offset for k in other.ml_iters)
+        self.ml_rejected.extend(k + k_offset for k in other.ml_rejected)
 
 
 @dataclass
 class SolverResult:
     x: torch.Tensor
     history: History
+    u: torch.Tensor | None = None  # last dual variable of the prox (warm start)
 
 
 def fb(problem: Problem, **kwargs) -> SolverResult:
@@ -264,6 +287,9 @@ def _run(
     record_every: int = 1,
     x_true: torch.Tensor | None = None,
     ml_step: Callable[[torch.Tensor, int], tuple | None] | None = None,
+    u0: torch.Tensor | None = None,
+    rel_tol: float | None = None,
+    watch: Stopwatch | None = None,
 ) -> SolverResult:
     """Common loop of FB, FISTA and IML-FISTA.
 
@@ -274,6 +300,10 @@ def _run(
     FISTA asks for summable errors. Objective and SNR (if ``x_true`` is given) are recorded
     every ``record_every`` iterations with the clock stopped. ``ml_step(z, k)`` returns
     (z_k, accepted, ∇L(z_k)), or None when iteration k has no ML step.
+
+    For uSARA: ``u0`` warm-starts the dual variable of the prox (clipped to the current
+    weights), ``rel_tol`` also stops when ‖x_{k+1} − x_k‖ ≤ rel_tol ‖x_{k+1}‖, and a shared
+    ``watch`` makes the time (and ``time_budget``) count from the start of the whole run.
     """
     y = problem.y
     device = y.device
@@ -281,9 +311,9 @@ def _run(
     tau = 1.0 / problem.beta if tau is None else tau
     x = torch.zeros(*y.shape[:-1], *img_size, device=device) if x0 is None else x0.clone()
     x_prev = x
-    u = None  # dual variable of the prox, reused as warm start
+    u = u0  # dual variable of the prox, reused as warm start
     hist = History()
-    watch = Stopwatch(device)
+    watch = Stopwatch(device) if watch is None else watch
 
     def record(k: int) -> None:
         hist.iters.append(k)
@@ -324,6 +354,92 @@ def _run(
         hist.inner_iters.append(res.n_iter)
         if k % record_every == 0:
             record(k)
+        if rel_tol is not None and torch.linalg.vector_norm(x - x_prev) <= rel_tol * (
+            torch.linalg.vector_norm(x)
+        ):
+            break
     if hist.iters[-1] != k:
         record(k)
-    return SolverResult(x=x, history=hist)
+    return SolverResult(x=x, history=hist, u=u)
+
+
+def noise_level_rho(sigma: float, beta: float) -> float:
+    """ρ = η / √(2β): noise level in the image (and SARA) domain, as in uSARA.
+
+    η = σ/√2 is the standard deviation of the real (and imaginary) part of the visibility
+    noise, σ that of each complex entry (``data.add_noise``), and β = ‖Φ‖².
+    """
+    return sigma / math.sqrt(2) / math.sqrt(2 * beta)
+
+
+def update_weights(x: torch.Tensor, sara: SARA, lam: float, rho: float) -> torch.Tensor:
+    """W_{i+1} = λ ρ (ρ + |Ψ* x|)⁻¹.
+
+    The paper writes λ (ρ + |Ψ* x|)⁻¹; the extra factor ρ (a choice of this implementation)
+    makes the weights of a zero image equal to λ, so W_0 = λ is the unweighted problem.
+    """
+    return lam * rho / (rho + sara.adjoint(x).abs())
+
+
+def usara(
+    problem: Problem,
+    lam: float,
+    rho: float,
+    n_reweights: int = 10,
+    coarse: list[CoarseModel] | None = None,
+    inner_max_iter: int = 50,
+    inner_rel_tol: float | None = None,
+    time_budget: float | None = None,
+    record_every: int = 1,
+    x_true: torch.Tensor | None = None,
+    x0: torch.Tensor | None = None,
+    **kwargs,
+) -> SolverResult:
+    """uSARA: reweighted analysis ℓ1, each problem solved by FISTA or IML-FISTA.
+
+    Problem i has weights W_i (W_0 = λ, then ``update_weights`` with ρ) and is solved from
+    the previous solution and dual variable, with the inertia restarted (k = 1), for
+    ``inner_max_iter`` iterations, or fewer if ‖x_{k+1} − x_k‖ ≤ ``inner_rel_tol`` ‖x_{k+1}‖.
+    The default is a fixed number of iterations: on the demo data a relative-variation
+    test (5e-4) stopped every problem after the first within 1–2 iterations, so the
+    weights were updated almost every iteration and the SNR dropped. With
+    ``coarse`` the solver is ``iml_fista`` (other keywords: ml_iters, p, alpha, gamma, a, and
+    the prox options of ``_run``), so the ML steps come at the first iterations of every
+    problem; without, ``fista``. Stops after ``n_reweights`` weight updates or when the total
+    time (weight updates included) exceeds ``time_budget``. ``problem.weights`` is ignored.
+    Since W_i ≤ λ, the best λ is larger than for the unweighted problem (×3 on the demo).
+
+    The returned history concatenates the runs; the objective of each point is that of the
+    problem being solved (weights W_i), so it jumps at each update (``reweight_iters``).
+    """
+    device = problem.y.device
+    watch = Stopwatch(device)
+    hist, x, u, k_total = None, x0, None, 0
+    weights: torch.Tensor | float = lam
+    for i in range(n_reweights + 1):
+        sub = Problem(problem.physics, problem.y, weights, problem.sara, problem.beta)
+        opts = dict(
+            x0=x,
+            u0=u,
+            n_iter=inner_max_iter,
+            rel_tol=inner_rel_tol,
+            time_budget=time_budget,
+            record_every=record_every,
+            x_true=x_true,
+            watch=watch,
+            **kwargs,
+        )
+        res = fista(sub, **opts) if coarse is None else iml_fista(sub, coarse, **opts)
+        if hist is None:
+            hist = res.history
+        else:
+            hist.append(res.history, k_total)
+        x, u = res.x, res.u
+        k_total += len(res.history.inner_iters)
+        if i == n_reweights or (time_budget is not None and watch.elapsed >= time_budget):
+            break
+        watch.start()
+        weights = update_weights(x, problem.sara, lam, rho)
+        watch.stop()
+        hist.reweight_iters.append(k_total)
+    return SolverResult(x=x, history=hist, u=u)
