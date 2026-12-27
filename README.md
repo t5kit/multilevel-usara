@@ -1,5 +1,7 @@
 # multilevel-usara
 
+![multilevel-usara](assets/banner.png)
+
 Unofficial PyTorch implementation of the multilevel acceleration of uSARA for
 radio-interferometric (RI) imaging, from
 
@@ -17,6 +19,8 @@ from this code may differ from the paper's for that reason.
   forward-backward (FB), FISTA and IML-FISTA. The coarse levels of IML-FISTA live in the
   **visibility domain**: level *h* keeps the shortest half of the baselines of level *h − 1*,
   so all levels share the image space and need no prolongation or restriction.
+
+  ![u-v coverage at each level](assets/uv_levels.png)
 - Everything runs on CPU, Apple GPUs (MPS) and NVIDIA GPUs (CUDA), on top of
   [DeepInverse](https://github.com/deepinv/deepinv) (`RadioInterferometry`, based on
   `torchkbnufft`) and [ptwt](https://github.com/v0lta/PyTorch-Wavelet-Toolbox).
@@ -76,6 +80,8 @@ Data sets:
 Cost of one operation: Φ*Φ takes 1.54 s at the fine level, and 0.78 s and 0.40 s at the two
 coarse levels. ΨΨ* takes 0.02 s. Peak GPU memory is 2.0 GB.
 
+![Convergence per iteration and per second](assets/convergence_m10M.png)
+
 | Run | Time to 1e-3 | SNR at 60 s | SNR at 600 s | Gap F − F* at iteration 10 |
 |---|---|---|---|---|
 | FISTA | **114 s** | **16.7 dB** | 25.5 dB | 0.86 F* |
@@ -91,6 +97,8 @@ only make each step cheaper.
 
 Demo data (MPS). The prox is run either with the default tolerance or with a fixed number of
 dual sub-iterations.
+
+![Time to 1e-3 for each prox cost](assets/prox_cost.png)
 
 | Prox | FISTA | IML 2 levels, p = 1, K = 5 | IML 3 levels, p = 5, K = 5 | IML 3 levels, p = 5, K = 20 |
 |---|---|---|---|---|
@@ -168,7 +176,8 @@ uv run pytest -q
 | `uv run python -m multilevel_usara.bench --device cuda --nt 5000 ...` | MeerKAT benchmark |
 
 [examples/colab_large_m.ipynb](examples/colab_large_m.ipynb) runs the MeerKAT benchmark on a
-free Colab GPU, with the exact arguments used above. The demo data are downloaded on first
+free Colab GPU, with the exact arguments used above.
+`uv run python scripts/make_figures.py` redraws the images in `assets/` from those results. The demo data are downloaded on first
 use into `data/`, and results are written to `results/`.
 
 ## Related work

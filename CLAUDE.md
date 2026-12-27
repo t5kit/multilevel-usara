@@ -91,4 +91,5 @@ src/multilevel_usara/
 uv sync
 uv run pytest -q
 uv run ruff check .
+uv run python scripts/make_figures.py   # redraw assets/ (banner, social preview, README figures)
 ```
